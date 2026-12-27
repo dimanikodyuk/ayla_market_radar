@@ -1,0 +1,10 @@
+{
+  "name": "Ayla Market Radar",
+  "id": "ayla-market-radar",
+  "service": "ayla-market-radar.service",
+  "port": 8101,
+  "path": "/",
+  "health_path": "/api/health",
+  "diagnostics_path": "/api/diagnostics",
+  "description": "Bybit public anomaly research; no real trading"
+}
