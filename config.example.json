@@ -30,5 +30,10 @@
   "paper_min_score": 85,
   "paper_horizon": 15,
   "paper_max_positions": 4,
-  "rest_min_interval_sec": 1.5
+  "rest_min_interval_sec": 1.5,
+  "recovery_lookback_hours": 72,
+  "multi_enabled": true,
+  "multi_capital": 200,
+  "regime_threshold_pct": 0.75,
+  "intelligence_days": 30
 }

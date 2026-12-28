@@ -15,7 +15,7 @@ async def lifespan(app):
     if os.getenv('AYLA_NO_SCANNER')!='1': await engine.start()
     yield
     if engine.client: await engine.stop()
-app=FastAPI(title='Ayla Market Radar',version='1.0',lifespan=lifespan)
+app=FastAPI(title='Ayla Market Radar',version='1.2',lifespan=lifespan)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 def index(): return FileResponse(ROOT/'static/index.html')
@@ -24,7 +24,7 @@ def index(): return FileResponse(ROOT/'static/index.html')
 async def health():
     s=engine.status(); now=time.time()
     healthy=(c['demo'] and s['ready_symbols']>0) or (s['ws_connected'] and now-s['last_ws']<90 and s['ready_symbols']>0)
-    return {'name':'Ayla Market Radar','version':'1.0','status':'ok' if healthy else 'starting' if s['seeding'] or now-engine.started<120 else 'degraded','mode':s['mode'],'symbols':s['symbols'],'uptime_sec':s['uptime'],'last_update':s['last_closed']}
+    return {'name':'Ayla Market Radar','version':'1.2','status':'ok' if healthy else 'starting' if s['seeding'] or now-engine.started<120 else 'degraded','mode':s['mode'],'symbols':s['symbols'],'uptime_sec':s['uptime'],'last_update':s['last_closed']}
 @app.get('/api/overview')
 async def overview(): return {**engine.status(),**db.counts()}
 @app.get('/api/events')
@@ -38,7 +38,7 @@ def chart(symbol:str,limit:int=Query(240,ge=30,le=500)):
     return {'candles':db.history(symbol.upper(),limit),'events':db.events(200,symbol.upper())}
 @app.get('/api/diagnostics')
 async def diagnostics():
-    d=engine.status(); d.update(db.counts()); d['disk_free_bytes']=shutil.disk_usage(ROOT).free; d['platform']=platform.system()
+    d=engine.status(); d.update(db.counts()); d.update(db.recovery_health(int(time.time()))); d['disk_free_bytes']=shutil.disk_usage(ROOT).free; d['platform']=platform.system()
     try:
         import resource
         r=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; d['peak_rss_mb']=round(r/(1024*1024 if platform.system()=='Darwin' else 1024),1)
@@ -52,3 +52,31 @@ def settings():
 
 @app.get('/api/paper')
 def paper(): return db.paper_summary(c['paper_capital'])
+
+@app.get('/api/heatmap')
+def heatmap(days:int=Query(7,ge=1,le=90),kind:str='',symbol:str='',score:int=Query(0,ge=0,le=100),horizon:int=Query(15)):
+    if horizon not in (1,5,15,30,60,240):
+        from fastapi import HTTPException
+        raise HTTPException(422,'Invalid horizon')
+    return db.heatmap(int(time.time()),days,kind,symbol.upper(),score,horizon)
+
+@app.get('/api/reverse')
+def reverse(days:int=Query(30,ge=1,le=90),horizon:int=Query(0),kind:str='',regime:str='',score:int=Query(0,ge=0,le=100)):
+    return db.comparison(int(time.time()),days,horizon,kind,regime,score,'kind')
+@app.get('/api/coin-ranking')
+def coin_ranking(days:int=Query(30,ge=1,le=90),horizon:int=Query(15),kind:str='',regime:str='',score:int=Query(0,ge=0,le=100)):
+    return db.comparison(int(time.time()),days,horizon,kind,regime,score,'symbol')
+@app.get('/api/regime')
+def regime(days:int=Query(30,ge=1,le=90),horizon:int=Query(15),kind:str='',score:int=Query(0,ge=0,le=100)):
+    from .intelligence import classify_market
+    now=int(time.time())
+    current=classify_market(db.history('BTCUSDT',65),now//60*60,c['regime_threshold_pct'])
+    return {'current':current,'threshold':c['regime_threshold_pct'],'distribution':db.regime_counts(now,days),'results':db.comparison(now,days,horizon,kind,'',score,'regime')}
+@app.get('/api/intelligence')
+def intelligence():
+    from .intelligence import intelligence_rating
+    now=int(time.time()); stats=list(db.intel_stats(now,c['paper_horizon'],c['intelligence_days']).values())
+    for r in stats:r['rating']=intelligence_rating(r['n'],r['avg_net']);r['reverse_rating']=intelligence_rating(r['n'],r['reverse_net'])
+    return {'asof':now,'days':c['intelligence_days'],'horizon':c['paper_horizon'],'stats':stats,'recent':db.latest_intelligence()}
+@app.get('/api/strategies')
+def strategies():return {'enabled':c['multi_enabled'],'horizon':c['paper_horizon'],'notional':c['paper_notional'],'min_score':c['paper_min_score'],'max_positions':c['paper_max_positions'],'portfolios':db.multi_summary()}

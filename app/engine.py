@@ -2,6 +2,7 @@ import asyncio, json, logging, random, time, math
 from collections import deque
 import httpx, websockets
 from .detect import detect, num, pct
+from .intelligence import classify_market,intelligence_for
 log=logging.getLogger('radar')
 class RateLimitExhausted(RuntimeError): pass
 def parse_rest(symbol,row):
@@ -21,6 +22,12 @@ class Engine:
         self.rest_lock=asyncio.Lock(); self.rest_next=0.; self.rest_pause_until=0.
         self.rest_interval=float(c.get('rest_min_interval_sec',1.5)); self.rate_limits=0; self.rest_retries=0
         self.seed_total=0; self.seed_done=0; self.seed_cached=0
+        self.recovery_deferred={}; self.recovery_requests=0; self.recovery_rows=0; self.recovery_jobs=0; self.recovery_last=0; self.recovery_active=None
+        self.intel_cache={}; self.intel_asof=0; self.market_regime={"regime":"unknown","btc_return":None,"regime_ts":None}
+        self.db.ensure_accounts(float(c.get("multi_capital",200)))
+        self.last_tick_wall=time.time(); self.last_outage_gap_sec=0; self.startup_data_gap_sec=0
+        with self.db.conn() as conn: last=conn.execute('SELECT max(ts) FROM candles').fetchone()[0]
+        if last is not None: self.startup_data_gap_sec=max(0,int(self.started-last))
     def error(self,where,e):
         # Do not expose secrets or full URLs.
         msg=str(e).split('?')[0][:180] if where!='telegram' else type(e).__name__
@@ -109,6 +116,8 @@ class Engine:
                         self.error('history '+s,e); self.gaps.add(s)
                 # Merge already persisted live candles, rather than overwriting WS progress.
                 self.hist[s]=deque(self.db.history(s,self.c['history_minutes']),maxlen=self.c['history_minutes'])
+                h=self.hist[s]
+                if len(h)>=31 and h[-1]['ts']>=cutoff and all(h[i]['ts']-h[i-1]['ts']==60 for i in range(len(h)-30,len(h))): self.gaps.discard(s)
                 self.seed_done+=1
                 if self.seed_done%10==0 or self.seed_done==self.seed_total:
                     log.info('History warmup %s/%s (cache %s, deferred %s)',self.seed_done,self.seed_total,self.seed_cached,len(self.gaps))
@@ -136,6 +145,39 @@ class Engine:
                 self.hist[s]=deque(self.db.history(s,self.c['history_minutes']),maxlen=self.c['history_minutes'])
             except Exception as e:
                 self.error('gap '+s,e); self.gaps.add(s)
+    async def recovery_once(self):
+        now=int(time.time()); window=self.c.get('recovery_lookback_hours',72)*3600
+        plan=await asyncio.to_thread(self.db.recovery_plan,now,window)
+        self.recovery_jobs=len({x['symbol'] for x in plan})
+        self.recovery_deferred={k:v for k,v in self.recovery_deferred.items() if v>time.monotonic()}
+        item=next((x for x in plan if x['symbol'] not in self.recovery_deferred),None)
+        if item is None: return False
+        s=item['symbol']; first=item['first']; last=min(item['last'],first+999*60,now//60*60)
+        self.recovery_active=s; self.recovery_requests+=1
+        try:
+            result=await self.rest('/v5/market/kline',symbol=s,interval=1,limit=min(1000,(last-first)//60+1),start=(first-60)*1000,end=last*1000-1)
+            rows=[parse_rest(s,r) for r in result['list']]
+            rows=[r for r in rows if first<=r[1]<=last and valid(r)]
+            self.db.candles(rows); self.recovery_rows+=len(rows); self.recovery_last=int(time.time())
+            # Resolve immediately; paper slots must not stay occupied after data returned.
+            self.db.resolve(self.recovery_last,self.c['roundtrip_cost_pct'],window)
+            self.db.paper_resolve(self.recovery_last,window); self.db.multi_resolve(self.recovery_last,window)
+            # Prevent hammering an unavailable range/delisted symbol. Retry later.
+            if not rows or first not in {r[1] for r in rows}: self.recovery_deferred[s]=time.monotonic()+300
+            return True
+        except Exception as e:
+            self.error('recovery '+s,e); self.recovery_deferred[s]=time.monotonic()+300
+            return False
+        finally: self.recovery_active=None
+    async def recovery_loop(self):
+        while True:
+            try:
+                if self.ws_connected:
+                    worked=await self.recovery_once()
+                    await asyncio.sleep(3 if worked else 30)
+                else: await asyncio.sleep(10)
+            except Exception as e:
+                self.error('recovery',e); await asyncio.sleep(30)
     async def stream(self):
         delay=2
         while True:
@@ -196,6 +238,7 @@ class Engine:
         if not rows: return
         rows.sort(key=lambda r:(r[1],r[0]!='BTCUSDT',r[0]))
         self.db.candles(rows)
+        observations=[]
         for row in rows:
             s,ts,*_=row; h=self.hist.setdefault(s,deque(maxlen=self.c['history_minutes']))
             if h and ts<=h[-1]['ts']: continue
@@ -203,21 +246,37 @@ class Engine:
             h.append(as_dict(row)); self.last_closed=max(self.last_closed,ts)
             if time.time()-ts>90 or ts>time.time()+5: continue
             btc=self.hist.get('BTCUSDT',[])
+            regime=classify_market(btc,ts,self.c.get('regime_threshold_pct',.75))
+            if ts>= (self.market_regime.get('regime_ts') or 0): self.market_regime=regime
             br=pct(btc[-1]['c'],btc[-6]['c']) if len(btc)>=6 and btc[-1]['ts']==ts and btc[-6]['ts']==ts-300 and s!='BTCUSDT' else None
             fresh=time.time()-self.ticker_at<=self.c['ticker_interval_sec']*2.5
+            if len(h)>=31 and h[-1]['ts']-h[-31]['ts']==30*60 and all(h[i]['ts']-h[i-1]['ts']==60 for i in range(len(h)-30,len(h))): observations.append((s,ts))
             sig=detect(list(h),self.tickers.get(s) if fresh else None,self.old.get(s) if fresh else None,br,self.c)
             if sig:
                 added=self.db.add_events(s,ts,row[5],sig,self.c['cooldown_minutes'])
                 if added:
+                    # The cache contains only outcomes already resolved, with targets at or before signal time.
+                    if not self.intel_asof or ts-self.intel_asof>=300 or ts<self.intel_asof:
+                        self.intel_cache=self.db.intel_stats(ts,self.c['paper_horizon'],self.c.get('intelligence_days',30))
+                        self.intel_asof=ts
+                    context={**regime,'stats_asof':self.intel_asof,'stats_horizon':self.c['paper_horizon'],
+                             'intelligence':{kind:intelligence_for(kind,regime['regime'],self.intel_cache) for kind,_,_ in added}}
+                    self.db.attach_context(s,ts,added,context)
                     self.db.paper_open(s,ts,row[5],added,self.c)
+                    self.db.multi_open(s,ts,row[5],added,context,self.c)
                     await self.alert(s,ts,added)
+        self.db.record_scans(observations)
     async def maintenance(self):
         while True:
             try:
                 await self.flush()
                 now=int(time.time())
+                gap=now-self.last_tick_wall
+                if gap>120: self.last_outage_gap_sec=int(gap)
+                self.last_tick_wall=now
                 if now-self.last_resolve>=15:
-                    self.db.resolve(now,self.c['roundtrip_cost_pct']); self.db.paper_resolve(now); self.last_resolve=now
+                    grace=self.c.get('recovery_lookback_hours',72)*3600
+                    self.db.resolve(now,self.c['roundtrip_cost_pct'],grace); self.db.paper_resolve(now,grace); self.db.multi_resolve(now,grace); self.last_resolve=now
                 if now-self.last_cleanup>=3600:
                     self.db.cleanup(now,self.c['retention_days'],self.c['event_retention_days']); self.last_cleanup=now
             except Exception as e: self.error('maintenance',e)
@@ -245,10 +304,10 @@ class Engine:
     async def start(self):
         self.client=httpx.AsyncClient(timeout=15,trust_env=False,limits=httpx.Limits(max_connections=4))
         self.tasks=[asyncio.create_task(self.maintenance()),asyncio.create_task(self.demo() if self.c['demo'] else self.stream())]
-        if not self.c['demo']: self.tasks.extend([asyncio.create_task(self.ticker_loop()),asyncio.create_task(self.repair_loop())])
+        if not self.c['demo']: self.tasks.extend([asyncio.create_task(self.ticker_loop()),asyncio.create_task(self.repair_loop()),asyncio.create_task(self.recovery_loop())])
     async def stop(self):
         for t in self.tasks: t.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)
         await self.client.aclose()
     def status(self):
-        return {'version':'1.0','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}
+        return {'version':'1.2','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'market_regime':self.market_regime['regime'],'btc_return_60m':self.market_regime['btc_return'],'intel_asof':self.intel_asof,'recovery_jobs':self.recovery_jobs,'recovery_active':self.recovery_active,'recovery_requests':self.recovery_requests,'recovery_rows':self.recovery_rows,'recovery_deferred':len(self.recovery_deferred),'recovery_last':self.recovery_last,'last_outage_gap_sec':self.last_outage_gap_sec,'startup_data_gap_sec':self.startup_data_gap_sec,'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}
