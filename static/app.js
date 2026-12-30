@@ -92,21 +92,21 @@ async function loadComparison(t){
  $(t+'-table').innerHTML=compRows(rows,t==='reverse'?n=>types[n]||n:t==='regime'?regimeLabel:n=>n);
 }
 function drawStrategies(){
- if(!strategyData)return;let p=strategyData.portfolios,sel=$('strat-select'),old=sel.value;
- $('strat-note').textContent=(strategyData.enabled?'Симуляції активні':'Нові входи вимкнені')+' · '+strategyData.notional+' $ на позицію · '+strategyData.horizon+' хв · оцінка ≥'+strategyData.min_score+' · максимум '+strategyData.max_positions+' позицій на портфель. Віртуальний баланс лише за закритими угодами.';
+ if(!strategyData)return;let p=strategyData.portfolios.filter(x=>!$('strat-group').value||x.group===$('strat-group').value),sel=$('strat-select'),old=sel.value;
+ $('strat-note').textContent=(strategyData.enabled?'Симуляції активні':'Нові входи вимкнені')+' · '+strategyData.notional+' $ на позицію · '+'Початкові профілі: '+strategyData.horizon+' хв · оцінка ≥'+strategyData.min_score+' · максимум '+strategyData.max_positions+' позицій на портфель. Віртуальний баланс лише за закритими угодами. Adaptive: N ≥ '+strategyData.adaptive_min_n+', Net ≥ '+strategyData.adaptive_min_net+'%, оцінка ≥ '+strategyData.adaptive_min_rating+'. '+(strategyData.experiments_enabled?'Експерименти активні.':'Експерименти вимкнені.');
  $('strat-kpis').innerHTML=p.map(x=>'<div class="kpi"><div class="label">'+esc(x.name)+'</div><strong>'+fmt(x.balance)+' $</strong><small class="'+(x.pnl<0?'down':'up')+'">'+fmt(x.pnl)+' $ · N '+x.closed+'</small></div>').join('');
- $('strat-table').innerHTML=table(['Стратегія','Правило','Капітал $','Баланс $','Gross $','Витрати $','PnL $','Дохідність','Win rate','Закриті','Відкриті','Прострочені','Missing'],p.map(x=>[esc(x.name),esc(x.rule),fmt(x.capital),fmt(x.balance),fmt(x.gross),fmt(x.costs),fmt(x.pnl),percent(x.return_pct),percent(x.win_pct),x.closed,x.open,x.overdue,x.missing]));
+ $('strat-table').innerHTML=table(['Стратегія','Старт (Київ)','Горизонт','Правило','Капітал $','Баланс $','Gross $','Витрати $','PnL $','Дохідність','Win rate','Закриті','Відкриті','Прострочені','Missing'],p.map(x=>[esc(x.name),esc(time(x.created)),x.strategy==='adaptive'?'1–240 хв':fmt(x.fixed_horizon??strategyData.horizon,0)+' хв',esc(x.rule),fmt(x.capital),fmt(x.balance),fmt(x.gross),fmt(x.costs),fmt(x.pnl),percent(x.return_pct),percent(x.win_pct),x.closed,x.open,x.overdue,x.missing]));
  sel.innerHTML=p.map(x=>'<option value="'+esc(x.strategy)+'">'+esc(x.name)+'</option>').join('');if(p.some(x=>x.strategy===old))sel.value=old;else if(p.some(x=>x.strategy==='baseline'))sel.value='baseline';
  drawStrategyDetail()
 }
 function drawStrategyDetail(){
  const p=strategyData?.portfolios.find(x=>x.strategy===$('strat-select').value);if(!p)return;
  drawEquity(p,'strat-equity');
- $('strat-trades').innerHTML=table(['Час входу','Монета','Тип','Оцінка','Режим','Напрям','Вхід','Вихід','Статус','PnL $'],p.trades.map(t=>[esc(time(t.ts)),esc(t.symbol),esc(types[t.kind]),t.score,esc(regimeLabel(t.regime)),t.side===1?'Long':'Short',fmt(t.entry,8),fmt(t.exit,8),esc(({open:'Відкрита',closed:'Закрита',missing:'Немає даних'})[t.status]),fmt(t.pnl)]))
+ $('strat-trades').innerHTML=table(['Час входу','Монета','Тип','Оцінка','Режим','Напрям','Горизонт','Вхід','Вихід','Статус','PnL $','Історичний Net','N','Оцінка','Джерело'],p.trades.map(t=>[esc(time(t.ts)),esc(t.symbol),esc(types[t.kind]),t.score,esc(regimeLabel(t.regime)),t.side===1?'Long':'Short',fmt((t.target-t.ts)/60,0)+' хв',fmt(t.entry,8),fmt(t.exit,8),esc(({open:'Відкрита',closed:'Закрита',missing:'Немає даних'})[t.status]),fmt(t.pnl),percent(t.expected_net),fmt(t.intel_n,0),fmt(t.intel_score,1),esc(({global:'Тип',regime:'Режим',none:'Немає'})[t.evidence_source]||'—')]))
 }
 for(const t of ['reverse','ranking','regime']){
  for(const [k,v] of Object.entries(types))$(t+'-kind').add(new Option(v,k));
  for(const k of ['days','h','kind','regime','score','n'])if($(t+'-'+k))$(t+'-'+k).onchange=load;
 }
-$('ranking-side').onchange=load;$('strat-select').onchange=drawStrategyDetail;
+$('ranking-side').onchange=load;$('strat-select').onchange=drawStrategyDetail;$('strat-group').onchange=drawStrategies;
 document.querySelectorAll('[data-fetch]').forEach(b=>b.onclick=load);

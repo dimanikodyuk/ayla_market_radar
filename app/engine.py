@@ -24,7 +24,8 @@ class Engine:
         self.seed_total=0; self.seed_done=0; self.seed_cached=0
         self.recovery_deferred={}; self.recovery_requests=0; self.recovery_rows=0; self.recovery_jobs=0; self.recovery_last=0; self.recovery_active=None
         self.intel_cache={}; self.intel_asof=0; self.market_regime={"regime":"unknown","btc_return":None,"regime_ts":None}
-        self.db.ensure_accounts(float(c.get("multi_capital",200)))
+        self.db.ensure_accounts(float(c.get("multi_capital",200)),float(c.get("experimental_capital",200)))
+        self.experimental_cache={};self.experimental_asof=0
         self.last_tick_wall=time.time(); self.last_outage_gap_sec=0; self.startup_data_gap_sec=0
         with self.db.conn() as conn: last=conn.execute('SELECT max(ts) FROM candles').fetchone()[0]
         if last is not None: self.startup_data_gap_sec=max(0,int(self.started-last))
@@ -261,6 +262,15 @@ class Engine:
                         self.intel_asof=ts
                     context={**regime,'stats_asof':self.intel_asof,'stats_horizon':self.c['paper_horizon'],
                              'intelligence':{kind:intelligence_for(kind,regime['regime'],self.intel_cache) for kind,_,_ in added}}
+                    # Separate prospective model: one historical query for all horizons, at most every 15 min.
+                    if self.c.get('multi_enabled',True) and self.c.get('experiments_enabled',True) and any(side and score>=self.c['paper_min_score'] for _,score,side in added):
+                        if not self.experimental_asof or ts-self.experimental_asof>=900 or ts<self.experimental_asof:
+                            try:
+                                self.experimental_cache=await asyncio.to_thread(self.db.experimental_stats,ts,self.c.get('intelligence_days',30),self.c['paper_min_score'])
+                                self.experimental_asof=ts
+                            except Exception as ex:
+                                self.error('experimental intelligence',ex);self.experimental_cache={};self.experimental_asof=ts
+                        context.update(experimental_stats=self.experimental_cache,experimental_asof=self.experimental_asof)
                     self.db.attach_context(s,ts,added,context)
                     self.db.paper_open(s,ts,row[5],added,self.c)
                     self.db.multi_open(s,ts,row[5],added,context,self.c)
@@ -310,4 +320,4 @@ class Engine:
         await asyncio.gather(*self.tasks,return_exceptions=True)
         await self.client.aclose()
     def status(self):
-        return {'version':'1.2','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'market_regime':self.market_regime['regime'],'btc_return_60m':self.market_regime['btc_return'],'intel_asof':self.intel_asof,'recovery_jobs':self.recovery_jobs,'recovery_active':self.recovery_active,'recovery_requests':self.recovery_requests,'recovery_rows':self.recovery_rows,'recovery_deferred':len(self.recovery_deferred),'recovery_last':self.recovery_last,'last_outage_gap_sec':self.last_outage_gap_sec,'startup_data_gap_sec':self.startup_data_gap_sec,'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}
+        return {'version':'1.3','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'market_regime':self.market_regime['regime'],'btc_return_60m':self.market_regime['btc_return'],'intel_asof':self.intel_asof,'experimental_asof':self.experimental_asof,'recovery_jobs':self.recovery_jobs,'recovery_active':self.recovery_active,'recovery_requests':self.recovery_requests,'recovery_rows':self.recovery_rows,'recovery_deferred':len(self.recovery_deferred),'recovery_last':self.recovery_last,'last_outage_gap_sec':self.last_outage_gap_sec,'startup_data_gap_sec':self.startup_data_gap_sec,'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}

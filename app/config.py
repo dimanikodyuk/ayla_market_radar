@@ -19,4 +19,5 @@ def load_config():
     if not isinstance(c["recovery_lookback_hours"],int) or not 24<=c["recovery_lookback_hours"]<=168: raise ValueError("Invalid recovery window")
     if not isinstance(c["multi_enabled"],bool) or not isinstance(c["multi_capital"],(int,float)) or not 0<c["multi_capital"]<=1e9: raise ValueError("Invalid multi capital/settings")
     if not 0<c["regime_threshold_pct"]<=10 or not isinstance(c["intelligence_days"],int) or not 1<=c["intelligence_days"]<=90: raise ValueError("Invalid intelligence settings")
+    if not isinstance(c["experiments_enabled"],bool) or not isinstance(c["experimental_capital"],(int,float)) or not 0<c["experimental_capital"]<=1e9: raise ValueError("Invalid experimental settings")
     return c

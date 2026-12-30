@@ -38,7 +38,7 @@ class IntelligenceTest(unittest.IsolatedAsyncioTestCase):
         self.db.multi_open('X',ts,100,sig,self.ctx(),self.c)
         self.db.multi_open('X',ts,100,sig,self.ctx(),self.c)
         p={x['strategy']:x for x in self.db.multi_summary()}
-        self.assertEqual(len(p),5);self.assertTrue(all(x['open']==1 and x['reserved']==25 for x in p.values()))
+        self.assertEqual(len(p),9);self.assertTrue(all(x['open']==1 and x['reserved']==25 for x in p.values() if x['group']=='original'));self.assertTrue(all(x['open']==0 for x in p.values() if x['group']=='experimental'))
         self.assertEqual(p['reverse']['trades'][0]['side'],-1)
         self.assertEqual(self.db.paper_summary(200)['open'],0)
         self.assertEqual(self.db.events()[0]['context']['intel_score'],73)
@@ -56,7 +56,7 @@ class IntelligenceTest(unittest.IsolatedAsyncioTestCase):
         self.c['paper_max_positions']=1
         self.db.multi_open('X',self.ts,100,[('combined',95,1)],self.ctx(),self.c)
         self.db.multi_open('Y',self.ts,100,[('combined',95,1)],self.ctx(),self.c)
-        self.assertTrue(all(x['open']==1 for x in self.db.multi_summary()))
+        self.assertTrue(all(x['open']==1 for x in self.db.multi_summary() if x['group']=='original'))
     async def test_old_context_unknown_and_new_context_group(self):
         ts=self.ts
         self.db.add_events('X',ts,100,[('combined',95,1,{})],15)

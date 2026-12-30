@@ -35,5 +35,7 @@
   "multi_enabled": true,
   "multi_capital": 200,
   "regime_threshold_pct": 0.75,
-  "intelligence_days": 30
+  "intelligence_days": 30,
+  "experiments_enabled": true,
+  "experimental_capital": 200
 }
