@@ -4,7 +4,7 @@ const fmt=(x,n=2)=>x==null?'—':Number(x).toLocaleString('uk-UA',{maximumFracti
 const time=x=>x?new Date(x*1000).toLocaleString('uk-UA',{timeZone:'Europe/Kyiv',hour12:false}):'—';
 const percent=x=>x==null?'—':`<span class="${x>0?'up':x<0?'down':''}">${x>0?'+':''}${fmt(x)}%</span>`;
 const types={volume:'Сплеск обсягу',impulse:'Ціновий імпульс',squeeze:'Стиснення волатильності',oi:'Сплеск OI',imbalance:'Дисбаланс BBO',divergence:'Розбіжність із BTC',volume_div:'Розбіжність ціни й обсягу',spread:'Аномальний спред',funding:'Аномальний funding',combined:'Комбінація'};
-const names={overview:'Огляд ринку',events:'Радар аномалій',research:'Дослідження',heatmap:'Теплові карти',chart:'Графіки',lab:'Лабораторія гіпотез',reverse:'Reverse Strategy Lab',regime:'Market Regime',ranking:'Рейтинг монет',intelligence:'Signal Intelligence',strategies:'Multi-Strategy Paper',paper:'Paper Trading',diag:'Діагностика',settings:'Налаштування'};
+const names={overview:'Огляд ринку',events:'Радар аномалій',research:'Дослідження',heatmap:'Теплові карти',chart:'Графіки',lab:'Лабораторія гіпотез',reverse:'Reverse Strategy Lab',regime:'Market Regime',ranking:'Рейтинг монет',intelligence:'Signal Intelligence',strategies:'Multi-Strategy Paper',risk:'Risk & Exit Lab',paper:'Paper Trading',diag:'Діагностика',settings:'Налаштування'};
 let tab='overview', busy=false, chartData=null, heatData=null, heatSelected=null, strategyData=null;
 async function api(path){const r=await fetch('/api/'+path,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
 function table(headers,rows){return rows.length?`<div class="tablewrap"><table><thead><tr>${headers.map(x=>'<th>'+esc(x)+'</th>').join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`:'<div class="empty">Поки немає даних. Сканер накопичує статистику.</div>'}
@@ -28,6 +28,7 @@ async function load(){
  else if(tab==='heatmap'){const q=new URLSearchParams({days:$('heat-days').value,kind:$('heat-kind').value,symbol:$('heat-symbol').value.trim(),score:String(Math.min(100,Math.max(0,Number($('heat-score').value)||0))),horizon:$('heat-h').value});heatData=await api('heatmap?'+q);$('heat-download').href='/api/heatmap?'+q;drawHeat()}
  else if(['reverse','regime','ranking'].includes(tab)){await loadComparison(tab)}
  else if(tab==='intelligence'){const d=await api('intelligence');$('intel-note').textContent='Період '+d.days+' днів · Горизонт '+d.horizon+' хв · Станом на '+time(d.asof);$('intel-table').innerHTML=table(['Аномалія','Режим','N','Net','Реверс Net','Оцінка','Реверс оцінка'],d.stats.map(r=>[esc(types[r.kind]),esc(r.regime==='all'?'Усі':regimeLabel(r.regime)),r.n,percent(r.avg_net),percent(r.reverse_net),fmt(r.rating,1),fmt(r.reverse_rating,1)]));$('intel-recent').innerHTML=table(['Час','Монета','Тип','Режим','N','Оцінка','Реверс','Джерело'],d.recent.map(r=>[esc(time(r.ts)),esc(r.symbol),esc(types[r.kind]),esc(regimeLabel(r.regime)),r.intel_n,fmt(r.intel_score,1),fmt(r.intel_reverse_score,1),esc(({regime:'Режим',global:'Тип',none:'Немає'})[r.intel_source]||r.intel_source)]))}
+ else if(tab==='risk'){await loadRisk()}
  else if(tab==='strategies'){strategyData=await api('strategies');drawStrategies()}
  else if(tab==='chart'){let syms=await api('symbols');let sel=$('chart-symbol'),old=sel.value;sel.innerHTML=syms.map(x=>`<option value="${esc(x.symbol)}">${esc(x.symbol)}</option>`).join('');if(syms.some(x=>x.symbol===old))sel.value=old;if(sel.value){chartData=await api('chart/'+encodeURIComponent(sel.value)+'?limit='+$('chart-limit').value);draw();$('chart-events').innerHTML=eventTable(chartData.events.filter(e=>e.ts>=chartData.candles[0]?.ts).slice(0,30))}else{$('chart-caption').textContent='Очікуємо список монет';chartData=null;draw()}}
  else if(tab==='paper'){let p=await api('paper');$('paper-kpis').innerHTML=[['Баланс',p.balance],['PnL',p.realized_pnl],['Доступно',p.available],['Зарезервовано',p.reserved]].map(([k,v])=>`<div class="kpi"><div class="label">${k}</div><strong>${fmt(v)} $</strong></div>`).join('');$('paper-summary').textContent='Gross: '+fmt(p.gross_pnl)+' $ · Витрати: '+fmt(p.costs)+' $ · Win rate: '+(p.closed?fmt(p.wins/p.closed*100)+'%':'—')+' · Прострочені: '+p.overdue+' · Недоступні: '+p.missing;$('paper-table').innerHTML=table(['Вхід (Київ)','Монета','Тип','Напрям','Номінал $','Вхід','Вихід','Статус','PnL $'],p.trades.map(t=>[esc(time(t.ts)),esc(t.symbol),esc(types[t.kind]),t.side===1?'Long':'Short',fmt(t.notional),fmt(t.entry,8),fmt(t.exit,8),({open:'Відкрита',closed:'Закрита',missing:'Немає даних'})[t.status],fmt(t.pnl)]));drawEquity(p)}
@@ -48,7 +49,7 @@ function go(t){tab=t;document.querySelectorAll('.page').forEach(x=>x.classList.t
 document.addEventListener('click',async e=>{let b=e.target.closest('button');if(!b)return;if(b.dataset.tab)go(b.dataset.tab);if(b.dataset.go)go(b.dataset.go);if(b.dataset.symbol){let sym=b.dataset.symbol;go('chart');while(busy)await new Promise(r=>setTimeout(r,80));$('chart-symbol').value=sym;load()}});
 for(const [k,v] of Object.entries(types)){$('filter-kind').add(new Option(v,k));$('heat-kind').add(new Option(v,k))}
 $('heat-apply').onclick=load;for(const id of ['heat-days','heat-kind','heat-h','heat-score'])$(id).onchange=load;for(const id of ['heat-metric','heat-min'])$(id).onchange=drawHeat;$('refresh').onclick=load;$('apply-filter').onclick=load;for(const id of ['research-h','chart-symbol','chart-limit','lab-n'])$(id).onchange=load;
-window.addEventListener('resize',()=>{if(tab==='chart')draw();if(tab==='strategies')drawStrategyDetail()});let refreshTicks=0;setInterval(()=>{refreshTicks++;if(!['reverse','ranking','regime','intelligence','strategies'].includes(tab)||refreshTicks%4===0)load()},15000);setInterval(()=>{$('clock').textContent=time(Date.now()/1000)},1000);load();
+window.addEventListener('resize',()=>{if(tab==='chart')draw();if(tab==='strategies')drawStrategyDetail()});let refreshTicks=0;setInterval(()=>{refreshTicks++;if(!['reverse','ranking','regime','intelligence','strategies','risk'].includes(tab)||refreshTicks%4===0)load()},15000);setInterval(()=>{$('clock').textContent=time(Date.now()/1000)},1000);load();
 
 function drawEquity(p,canvas='equity'){let cv=$(canvas),w=cv.clientWidth,h=cv.clientHeight,dpr=devicePixelRatio||1;if(!w||!h)return;cv.width=w*dpr;cv.height=h*dpr;let x=cv.getContext('2d');x.scale(dpr,dpr);let arr=[p.equity_start??p.capital,...p.equity.map(e=>e.balance)],hi=Math.max(...arr)+.01,lo=Math.min(...arr)-.01;let px=i=>25+i/Math.max(1,arr.length-1)*(w-95),py=v=>20+(hi-v)/(hi-lo)*(h-40);x.font='11px system-ui';for(let i=0;i<5;i++){let y=20+(h-40)*i/4;x.strokeStyle='#26384a';x.beginPath();x.moveTo(25,y);x.lineTo(w-70,y);x.stroke();x.fillStyle='#91a2b9';x.fillText(fmt(hi-(hi-lo)*i/4),w-65,y)}x.beginPath();x.strokeStyle='#45d6a4';x.lineWidth=2;arr.forEach((v,i)=>i?x.lineTo(px(i),py(v)):x.moveTo(px(i),py(v)));x.stroke();x.fillStyle='#45d6a4';x.beginPath();x.arc(px(arr.length-1),py(arr.at(-1)),3,0,Math.PI*2);x.fill()}
 
@@ -95,14 +96,15 @@ function drawStrategies(){
  if(!strategyData)return;let p=strategyData.portfolios.filter(x=>!$('strat-group').value||x.group===$('strat-group').value),sel=$('strat-select'),old=sel.value;
  $('strat-note').textContent=(strategyData.enabled?'Симуляції активні':'Нові входи вимкнені')+' · '+strategyData.notional+' $ на позицію · '+'Початкові профілі: '+strategyData.horizon+' хв · оцінка ≥'+strategyData.min_score+' · максимум '+strategyData.max_positions+' позицій на портфель. Віртуальний баланс лише за закритими угодами. Adaptive: N ≥ '+strategyData.adaptive_min_n+', Net ≥ '+strategyData.adaptive_min_net+'%, оцінка ≥ '+strategyData.adaptive_min_rating+'. '+(strategyData.experiments_enabled?'Експерименти активні.':'Експерименти вимкнені.');
  $('strat-kpis').innerHTML=p.map(x=>'<div class="kpi"><div class="label">'+esc(x.name)+'</div><strong>'+fmt(x.balance)+' $</strong><small class="'+(x.pnl<0?'down':'up')+'">'+fmt(x.pnl)+' $ · N '+x.closed+'</small></div>').join('');
- $('strat-table').innerHTML=table(['Стратегія','Старт (Київ)','Горизонт','Правило','Капітал $','Баланс $','Gross $','Витрати $','PnL $','Дохідність','Win rate','Закриті','Відкриті','Прострочені','Missing'],p.map(x=>[esc(x.name),esc(time(x.created)),x.strategy==='adaptive'?'1–240 хв':fmt(x.fixed_horizon??strategyData.horizon,0)+' хв',esc(x.rule),fmt(x.capital),fmt(x.balance),fmt(x.gross),fmt(x.costs),fmt(x.pnl),percent(x.return_pct),percent(x.win_pct),x.closed,x.open,x.overdue,x.missing]));
+ $('strat-table').innerHTML=table(['Стратегія','Старт (Київ)','Горизонт','Правило','Капітал $','Баланс $','Gross $','Витрати $','PnL $','Дохідність','Win rate','Закриті','Відкриті','Прострочені','Missing'],p.map(x=>[esc(x.name),esc(time(x.created)),x.strategy==='adaptive'?'1–240 хв':x.strategy==='adaptive_v2'?'5–60 хв':fmt(x.fixed_horizon??strategyData.horizon,0)+' хв',esc(x.rule),fmt(x.capital),fmt(x.balance),fmt(x.gross),fmt(x.costs),fmt(x.pnl),percent(x.return_pct),percent(x.win_pct),x.closed,x.open,x.overdue,x.missing]));
  sel.innerHTML=p.map(x=>'<option value="'+esc(x.strategy)+'">'+esc(x.name)+'</option>').join('');if(p.some(x=>x.strategy===old))sel.value=old;else if(p.some(x=>x.strategy==='baseline'))sel.value='baseline';
+ $('reset-selected').disabled=!strategyData.reset_enabled||!sel.value;$('reset-multi').disabled=!strategyData.reset_enabled;
  drawStrategyDetail()
 }
 function drawStrategyDetail(){
  const p=strategyData?.portfolios.find(x=>x.strategy===$('strat-select').value);if(!p)return;
  drawEquity(p,'strat-equity');
- $('strat-trades').innerHTML=table(['Час входу','Монета','Тип','Оцінка','Режим','Напрям','Горизонт','Вхід','Вихід','Статус','PnL $','Історичний Net','N','Оцінка','Джерело'],p.trades.map(t=>[esc(time(t.ts)),esc(t.symbol),esc(types[t.kind]),t.score,esc(regimeLabel(t.regime)),t.side===1?'Long':'Short',fmt((t.target-t.ts)/60,0)+' хв',fmt(t.entry,8),fmt(t.exit,8),esc(({open:'Відкрита',closed:'Закрита',missing:'Немає даних'})[t.status]),fmt(t.pnl),percent(t.expected_net),fmt(t.intel_n,0),fmt(t.intel_score,1),esc(({global:'Тип',regime:'Режим',none:'Немає'})[t.evidence_source]||'—')]))
+ $('strat-trades').innerHTML=table(['Час входу','Монета','Тип','Оцінка','Режим','Напрям','Горизонт','Вхід','Вихід','Статус','PnL $','Історичний Net','N','Оцінка','Джерело','Фактичний вихід','Причина','MFE','MAE'],p.trades.map(t=>[esc(time(t.ts)),esc(t.symbol),esc(types[t.kind]),t.score,esc(regimeLabel(t.regime)),t.side===1?'Long':'Short',fmt((t.target-t.ts)/60,0)+' хв',fmt(t.entry,8),fmt(t.exit,8),esc(({open:'Відкрита',closed:'Закрита',missing:'Немає даних'})[t.status]),fmt(t.pnl),percent(t.expected_net),fmt(t.intel_n,0),fmt(t.intel_score,1),esc(({global:'Тип',regime:'Режим',none:'Немає'})[t.evidence_source]||'—'),esc(time(t.exit_ts)),esc(({sl:'SL',tp:'TP',time:'Час'})[t.reason]||'—'),percent(t.mfe),percent(t.mae)]))
 }
 for(const t of ['reverse','ranking','regime']){
  for(const [k,v] of Object.entries(types))$(t+'-kind').add(new Option(v,k));
@@ -110,3 +112,33 @@ for(const t of ['reverse','ranking','regime']){
 }
 $('ranking-side').onchange=load;$('strat-select').onchange=drawStrategyDetail;$('strat-group').onchange=drawStrategies;
 document.querySelectorAll('[data-fetch]').forEach(b=>b.onclick=load);
+
+const riskLabels={paper:'Основний Paper',baseline:'Базова',reverse:'Реверс',combined:'Комбінована',trend:'За трендом',intelligent:'Intelligence',adaptive:'Adaptive 1.0',impulse_reverse_4h:'Impulse 4H',impulse_reverse_15m:'Impulse 15M',regime_reverse:'Regime Reversal',impulse_30_control:'Impulse 30M Control',impulse_30_exit:'Impulse 30M SL/TP',adaptive_v2:'Adaptive 2.0'};
+async function loadRisk(){
+ const q=new URLSearchParams({days:$('risk-days').value,fee:String(Math.min(5,Math.max(0,Number($('risk-fee').value)||0)))});
+ const d=await api('risk?'+q);$('risk-download').href='/api/risk?'+q;
+ const rows=[...d.leaderboard].sort((a,b)=>b.pnl-a.pnl);
+ $('risk-leader').innerHTML=table(['Стратегія','Старт (Київ)','N','Net $','Gross $','Витрати $','Net / номінал','Win rate','Просадка $','Просадка %','Беззбиткові витрати','Net $ за сценарієм'],rows.map(r=>[esc(riskLabels[r.strategy]||r.strategy),esc(time(r.created)),r.n,fmt(r.pnl),fmt(r.gross),fmt(r.costs),percent(r.avg_net),percent(r.win_pct),fmt(r.drawdown),percent(r.drawdown_pct),percent(r.break_even_fee),fmt(r.fee_net)]));
+ $('risk-paths').innerHTML=table(['Стратегія','N повних / усіх','MFE %','MAE %','SL','TP','Час'],rows.map(r=>[esc(riskLabels[r.strategy]||r.strategy),r.path_n+' / '+r.n,fmt(r.avg_mfe),fmt(r.avg_mae),r.exit_sl,r.exit_tp,r.exit_time]));
+ $('risk-coins').innerHTML=table(['Монета','Закриті','PnL $','Найгірша угода $','Макс. MAE %'],d.coins.map(r=>[esc(r.symbol),r.n,fmt(r.pnl),fmt(r.worst),fmt(r.mae_max)]));
+ $('risk-forward').innerHTML=table(['День UTC','N','Історичний Net','Фактичний Net'],d.forward.map(r=>[esc(new Date(r.day*1000).toISOString().slice(0,10)),r.n,percent(r.expected),percent(r.actual)]));
+ $('risk-resets').innerHTML=table(['Час','Рахунок','Видалено угод'],d.resets.map(r=>[esc(time(r.ts)),esc(riskLabels[r.scope]||r.scope),r.removed]));
+}
+$('risk-apply').onclick=load;$('risk-days').onchange=load;$('risk-fee').onchange=load;
+let resetting=false;
+async function resetAccount(scope){
+ if(resetting||!scope)return;
+ const label=riskLabels[scope]||({all:'ВСІ Paper-портфелі',multi:'всі Multi-Strategy рахунки'})[scope]||scope;
+ const confirmation=prompt('Скинути '+label+'? Усі відкриті та закриті угоди цього рахунку будуть видалені без відновлення; ринкові дані залишаться. Зробіть резервну копію бази за потреби. Введіть RESET для підтвердження.');
+ if(confirmation!=='RESET')return;
+ resetting=true;
+ try{
+  const r=await fetch('/api/paper/reset',{method:'POST',headers:{'Content-Type':'application/json','X-Ayla-Reset':'1'},body:JSON.stringify({scope,confirm:confirmation})});
+  const d=await r.json();if(!r.ok)throw Error(d.detail||r.status);
+  alert('Скинуто. Видалено угод: '+d.removed);await load();
+ }catch(e){alert('Не вдалося скинути: '+e.message)}finally{resetting=false}
+}
+$('reset-selected').onclick=()=>resetAccount($('strat-select').value);
+$('reset-multi').onclick=()=>resetAccount('multi');
+$('reset-paper').onclick=()=>resetAccount('paper');
+$('reset-all').onclick=()=>resetAccount('all');

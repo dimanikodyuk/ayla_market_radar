@@ -7,7 +7,7 @@ from app.engine import Engine
 from app.experiments import choose_experiments,evidence
 class ExperimentsTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.tmp=tempfile.TemporaryDirectory(); self.path=Path(self.tmp.name)/'db'; self.db=DB(self.path);self.cfg=load_config();self.e=Engine(self.cfg,self.db)
+        self.tmp=tempfile.TemporaryDirectory(); self.path=Path(self.tmp.name)/'db'; self.db=DB(self.path);self.cfg=load_config();self.cfg["risk_enabled"]=False;self.e=Engine(self.cfg,self.db)
         self.ts=int(time.time())//60*60
         # Simulated account creation before the incoming event.
         with self.db.conn() as c:c.execute('UPDATE strategy_accounts SET created=?',(self.ts-60,))
@@ -53,7 +53,7 @@ class ExperimentsTest(unittest.IsolatedAsyncioTestCase):
         self.db.ensure_accounts(500,500)
         self.db=DB(self.path);self.db.ensure_accounts(500,500)
         p={x['strategy']:x for x in self.db.multi_summary()}
-        self.assertEqual(len(p),9);self.assertEqual(p['baseline']['open'],1)
+        self.assertEqual(len(p),12);self.assertEqual(p['baseline']['open'],1)
         self.assertTrue(all(x['capital']==200 for x in p.values()))
         self.assertTrue(all(x['open']==0 for x in p.values() if x['group']=='experimental'))
     async def test_recovery_four_hour_target_after_outage(self):

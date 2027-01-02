@@ -1,7 +1,8 @@
 import time,json
 from .intelligence import STRATEGIES,intelligence_rating,choose_strategies
 from .experiments import EXPERIMENTS,FIXED_HORIZONS,choose_experiments
-ALL_STRATEGIES={**STRATEGIES,**EXPERIMENTS}
+from .risk import RISK_STRATEGIES,RISK_HORIZONS,risk_choices
+ALL_STRATEGIES={**STRATEGIES,**EXPERIMENTS,**RISK_STRATEGIES}
 EXT_SCHEMA="""
 CREATE TABLE IF NOT EXISTS event_context(event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,regime TEXT NOT NULL,btc_return REAL,regime_ts INTEGER,stats_asof INTEGER,stats_horizon INTEGER,intel_n INTEGER,intel_score REAL,intel_reverse_score REAL,intel_net REAL,intel_reverse_net REAL,intel_source TEXT);
 CREATE INDEX IF NOT EXISTS context_regime ON event_context(regime);
@@ -81,13 +82,15 @@ class ResearchExtensions:
         legacy=choose_strategies(signals,context,cfg['paper_min_score'])
         choices={name:(signal,side,cfg['paper_horizon'],None) for name,(signal,side) in legacy.items()}
         if cfg.get('experiments_enabled',True):choices.update(choose_experiments(signals,context,cfg))
+        if cfg.get("risk_enabled",True): choices.update(risk_choices(signals,context,cfg))
         if not choices:return
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
             for name,(signal,side,horizon,ev) in choices.items():
                 account=c.execute('SELECT capital,created FROM strategy_accounts WHERE strategy=?',(name,)).fetchone()
                 if not account:continue
                 # No experimental entries at timestamps preceding the account creation.
-                if name in EXPERIMENTS and ts<account['created']:continue
+                if ts<account['created'] and (name in EXPERIMENTS or name in RISK_STRATEGIES or c.execute("SELECT 1 FROM paper_reset_log WHERE scope IN ('all','multi',?) LIMIT 1",(name,)).fetchone()):continue
                 reserved,opened=c.execute("SELECT coalesce(sum(notional),0),count(*) FROM strategy_trades WHERE strategy=? AND status='open'",(name,)).fetchone()
                 if opened>=cfg['paper_max_positions']:continue
                 if c.execute("SELECT 1 FROM strategy_trades WHERE strategy=? AND symbol=? AND status='open'",(name,symbol)).fetchone():continue
@@ -98,14 +101,19 @@ class ResearchExtensions:
                 n=ev['n'] if ev is not None else intel.get('n',0)
                 cur=c.execute("""INSERT OR IGNORE INTO strategy_trades(strategy,symbol,kind,score,ts,target,signal_side,side,entry,notional,cost_pct,regime,intel_score,intel_n)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(name,symbol,kind,score,ts,ts+horizon*60,original,side,price,cfg['paper_notional'],cfg['roundtrip_cost_pct'],context['regime'],rating,n))
+                if cur.rowcount and name in RISK_STRATEGIES:
+                    c.execute('INSERT INTO risk_paths(trade_id,cursor,sl,tp) VALUES(?,?,?,?)',(cur.lastrowid,ts,1 if name=='impulse_30_exit' else None,2 if name=='impulse_30_exit' else None))
+                    if name=='adaptive_v2' and ev:
+                        c.execute('INSERT INTO risk_evidence VALUES(?,?,?,?,?,?,?)',(cur.lastrowid,ev['train_n'],ev['valid_n'],ev['train_net'],ev['valid_net'],ev['sd'],ev['coin_move']))
                 if cur.rowcount and ev is not None:
-                    c.execute("INSERT INTO strategy_decisions VALUES(?,?,?,?,?,?)",(cur.lastrowid,context.get('experimental_asof'),ev['net'],ev['source'],side*original,cfg['paper_min_score']))
+                    c.execute("INSERT INTO strategy_decisions VALUES(?,?,?,?,?,?)",(cur.lastrowid,context.get('risk_asof' if name=='adaptive_v2' else 'experimental_asof'),ev['net'],ev['source'],side*original,cfg['paper_min_score']))
     def multi_resolve(self,now,grace):
         with self.conn() as c:
-            for r in c.execute("""SELECT p.id,p.entry,p.side,p.notional,p.cost_pct,k.c FROM strategy_trades p JOIN candles k ON k.symbol=p.symbol AND k.ts=p.target WHERE p.status='open' AND p.target<=?""",(now,)).fetchall():
+            c.execute("BEGIN IMMEDIATE")
+            for r in c.execute("""SELECT p.id,p.entry,p.side,p.notional,p.cost_pct,k.c FROM strategy_trades p JOIN candles k ON k.symbol=p.symbol AND k.ts=p.target WHERE p.status='open' AND p.target<=? AND NOT EXISTS(SELECT 1 FROM risk_paths z WHERE z.trade_id=p.id)""",(now,)).fetchall():
                 id,entry,side,notional,cost,exit=r
                 c.execute("UPDATE strategy_trades SET status='closed',exit=?,pnl=? WHERE id=? AND status='open'",(exit,notional*((exit/entry-1)*side-cost/100),id))
-            c.execute("UPDATE strategy_trades SET status='missing' WHERE status='open' AND target<?",(now-grace,))
+            c.execute("UPDATE strategy_trades SET status='missing' WHERE status='open' AND target<? AND NOT EXISTS(SELECT 1 FROM risk_paths z WHERE z.trade_id=strategy_trades.id)",(now-grace,))
     def multi_summary(self):
         out=[]
         with self.conn() as c:
@@ -118,11 +126,11 @@ class ResearchExtensions:
                     coalesce(sum(CASE WHEN status='open' THEN notional ELSE 0 END),0) reserved,
                     coalesce(sum(status='open' AND target<?),0) overdue
                     FROM strategy_trades WHERE strategy=?""",(int(time.time())-120,name)).fetchone())
-                balance=capital+r['pnl']; r.update(strategy=name,name=ALL_STRATEGIES.get(name,(name,''))[0],rule=ALL_STRATEGIES.get(name,('',name))[1],group='experimental' if name in EXPERIMENTS else 'original',fixed_horizon=FIXED_HORIZONS.get(name),capital=capital,balance=balance,available=balance-r['reserved'],gross=r['pnl']+r['costs'],return_pct=100*r['pnl']/capital,win_pct=100*r['wins']/r['closed'] if r['closed'] else None,created=a['created'])
+                balance=capital+r['pnl']; r.update(strategy=name,name=ALL_STRATEGIES.get(name,(name,''))[0],rule=ALL_STRATEGIES.get(name,('',name))[1],group='risk' if name in RISK_STRATEGIES else 'experimental' if name in EXPERIMENTS else 'original',fixed_horizon=RISK_HORIZONS.get(name,FIXED_HORIZONS.get(name)),capital=capital,balance=balance,available=balance-r['reserved'],gross=r['pnl']+r['costs'],return_pct=100*r['pnl']/capital,win_pct=100*r['wins']/r['closed'] if r['closed'] else None,created=a['created'])
                 equity=[]; b=balance
-                for t in c.execute("SELECT target,pnl FROM strategy_trades WHERE strategy=? AND status='closed' ORDER BY target DESC,id DESC LIMIT 500",(name,)):
+                for t in c.execute("SELECT coalesce(p.exit_ts,t.target) target,t.pnl FROM strategy_trades t LEFT JOIN risk_paths p ON p.trade_id=t.id WHERE t.strategy=? AND t.status='closed' ORDER BY target DESC,t.id DESC LIMIT 500",(name,)):
                     equity.append({'ts':t['target'],'balance':b});b-=t['pnl']
                 equity.reverse();r['equity_start']=b;r['equity']=equity
-                r['trades']=[dict(row) for row in c.execute("SELECT t.*,d.asof evidence_asof,d.expected_net,d.source evidence_source,d.relative_side,d.training_min_score FROM strategy_trades t LEFT JOIN strategy_decisions d ON d.trade_id=t.id WHERE t.strategy=? ORDER BY t.ts DESC,t.id DESC LIMIT 100",(name,))]
+                r['trades']=[dict(row) for row in c.execute("SELECT t.*,d.asof evidence_asof,d.expected_net,d.source evidence_source,d.relative_side,d.training_min_score,p.exit_ts,p.reason,p.path_status,z.train_n,z.valid_n,z.train_net,z.valid_net,z.sd,z.coin_move,CASE WHEN p.path_status='complete' THEN p.mfe END mfe,CASE WHEN p.path_status='complete' THEN p.mae END mae FROM strategy_trades t LEFT JOIN strategy_decisions d ON d.trade_id=t.id LEFT JOIN risk_paths p ON p.trade_id=t.id LEFT JOIN risk_evidence z ON z.trade_id=t.id WHERE t.strategy=? ORDER BY t.ts DESC,t.id DESC LIMIT 100",(name,))]
                 out.append(r)
         return out

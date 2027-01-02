@@ -1,6 +1,8 @@
 import os, time, shutil, platform
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request, HTTPException
+from pydantic import BaseModel
+from urllib.parse import urlsplit
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from .config import load_config,ROOT
@@ -15,7 +17,7 @@ async def lifespan(app):
     if os.getenv('AYLA_NO_SCANNER')!='1': await engine.start()
     yield
     if engine.client: await engine.stop()
-app=FastAPI(title='Ayla Market Radar',version='1.3',lifespan=lifespan)
+app=FastAPI(title='Ayla Market Radar',version='1.4',lifespan=lifespan)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
 def index(): return FileResponse(ROOT/'static/index.html')
@@ -24,7 +26,7 @@ def index(): return FileResponse(ROOT/'static/index.html')
 async def health():
     s=engine.status(); now=time.time()
     healthy=(c['demo'] and s['ready_symbols']>0) or (s['ws_connected'] and now-s['last_ws']<90 and s['ready_symbols']>0)
-    return {'name':'Ayla Market Radar','version':'1.3','status':'ok' if healthy else 'starting' if s['seeding'] or now-engine.started<120 else 'degraded','mode':s['mode'],'symbols':s['symbols'],'uptime_sec':s['uptime'],'last_update':s['last_closed']}
+    return {'name':'Ayla Market Radar','version':'1.4','status':'ok' if healthy else 'starting' if s['seeding'] or now-engine.started<120 else 'degraded','mode':s['mode'],'symbols':s['symbols'],'uptime_sec':s['uptime'],'last_update':s['last_closed']}
 @app.get('/api/overview')
 async def overview(): return {**engine.status(),**db.counts()}
 @app.get('/api/events')
@@ -79,4 +81,23 @@ def intelligence():
     for r in stats:r['rating']=intelligence_rating(r['n'],r['avg_net']);r['reverse_rating']=intelligence_rating(r['n'],r['reverse_net'])
     return {'asof':now,'days':c['intelligence_days'],'horizon':c['paper_horizon'],'stats':stats,'recent':db.latest_intelligence()}
 @app.get('/api/strategies')
-def strategies():return {'enabled':c['multi_enabled'],'experiments_enabled':c['experiments_enabled'],'adaptive_horizons':[1,5,15,30,60,240],'adaptive_min_n':100,'adaptive_min_net':0.05,'adaptive_min_rating':53,'horizon':c['paper_horizon'],'notional':c['paper_notional'],'min_score':c['paper_min_score'],'max_positions':c['paper_max_positions'],'portfolios':db.multi_summary()}
+def strategies():return {'enabled':c['multi_enabled'],'experiments_enabled':c['experiments_enabled'],'risk_enabled':c['risk_enabled'],'reset_enabled':c['paper_reset_enabled'],'adaptive_horizons':[1,5,15,30,60,240],'adaptive_min_n':100,'adaptive_min_net':0.05,'adaptive_min_rating':53,'horizon':c['paper_horizon'],'notional':c['paper_notional'],'min_score':c['paper_min_score'],'max_positions':c['paper_max_positions'],'portfolios':db.multi_summary()}
+
+@app.get('/api/risk')
+def risk(days:int=Query(7,ge=1,le=30),fee:float=Query(0.16,ge=0,le=5)):
+    return db.risk_report(int(time.time()),days,fee)
+
+class ResetBody(BaseModel):
+    scope:str
+    confirm:str
+
+@app.post('/api/paper/reset')
+def reset_paper(body:ResetBody,request:Request):
+    if not c['paper_reset_enabled']:raise HTTPException(403,'Paper reset disabled')
+    # Explicit non-simple header and same-origin browser requests protect against cross-site forms.
+    origin=request.headers.get('origin')
+    if request.headers.get('x-ayla-reset')!='1' or (origin and urlsplit(origin).netloc!=request.headers.get('host')):
+        raise HTTPException(403,'Reset requires same-origin explicit header')
+    if body.confirm!='RESET':raise HTTPException(400,'Type RESET to confirm')
+    try:return db.reset_paper(body.scope)
+    except ValueError as e:raise HTTPException(400,str(e))

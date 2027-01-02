@@ -26,6 +26,8 @@ class Engine:
         self.intel_cache={}; self.intel_asof=0; self.market_regime={"regime":"unknown","btc_return":None,"regime_ts":None}
         self.db.ensure_accounts(float(c.get("multi_capital",200)),float(c.get("experimental_capital",200)))
         self.experimental_cache={};self.experimental_asof=0
+        self.db.ensure_risk_accounts(float(c.get("risk_capital",200)))
+        self.risk_cache={};self.risk_asof=0
         self.last_tick_wall=time.time(); self.last_outage_gap_sec=0; self.startup_data_gap_sec=0
         with self.db.conn() as conn: last=conn.execute('SELECT max(ts) FROM candles').fetchone()[0]
         if last is not None: self.startup_data_gap_sec=max(0,int(self.started-last))
@@ -162,7 +164,7 @@ class Engine:
             self.db.candles(rows); self.recovery_rows+=len(rows); self.recovery_last=int(time.time())
             # Resolve immediately; paper slots must not stay occupied after data returned.
             self.db.resolve(self.recovery_last,self.c['roundtrip_cost_pct'],window)
-            self.db.paper_resolve(self.recovery_last,window); self.db.multi_resolve(self.recovery_last,window)
+            self.db.paper_resolve(self.recovery_last,window); self.db.multi_resolve(self.recovery_last,window); self.db.risk_resolve(self.recovery_last,window)
             # Prevent hammering an unavailable range/delisted symbol. Retry later.
             if not rows or first not in {r[1] for r in rows}: self.recovery_deferred[s]=time.monotonic()+300
             return True
@@ -271,6 +273,16 @@ class Engine:
                             except Exception as ex:
                                 self.error('experimental intelligence',ex);self.experimental_cache={};self.experimental_asof=ts
                         context.update(experimental_stats=self.experimental_cache,experimental_asof=self.experimental_asof)
+                    if self.c.get('multi_enabled',True) and self.c.get('risk_enabled',True) and any(side and score>=self.c['paper_min_score'] for _,score,side in added):
+                        if not self.risk_asof or ts-self.risk_asof>=1800 or ts<self.risk_asof:
+                            try:
+                                self.risk_cache=await asyncio.to_thread(self.db.risk_snapshot,ts,self.c.get('intelligence_days',30),self.c['paper_min_score'])
+                            except Exception as ex:
+                                self.error('risk snapshot',ex);self.risk_cache={}
+                            self.risk_asof=ts
+                        recent=list(h)[-31:]
+                        move=(max(k['h'] for k in recent)/min(k['l'] for k in recent)-1)*100 if len(recent)==31 and min(k['l'] for k in recent)>0 and all(recent[i]['ts']-recent[i-1]['ts']==60 for i in range(1,31)) else None
+                        context.update(risk_stats=self.risk_cache,risk_asof=self.risk_asof,risk_coin_move=move)
                     self.db.attach_context(s,ts,added,context)
                     self.db.paper_open(s,ts,row[5],added,self.c)
                     self.db.multi_open(s,ts,row[5],added,context,self.c)
@@ -286,7 +298,7 @@ class Engine:
                 self.last_tick_wall=now
                 if now-self.last_resolve>=15:
                     grace=self.c.get('recovery_lookback_hours',72)*3600
-                    self.db.resolve(now,self.c['roundtrip_cost_pct'],grace); self.db.paper_resolve(now,grace); self.db.multi_resolve(now,grace); self.last_resolve=now
+                    self.db.resolve(now,self.c['roundtrip_cost_pct'],grace); self.db.paper_resolve(now,grace); self.db.multi_resolve(now,grace); self.db.risk_resolve(now,grace); self.db.collect_paths(now); self.last_resolve=now
                 if now-self.last_cleanup>=3600:
                     self.db.cleanup(now,self.c['retention_days'],self.c['event_retention_days']); self.last_cleanup=now
             except Exception as e: self.error('maintenance',e)
@@ -320,4 +332,4 @@ class Engine:
         await asyncio.gather(*self.tasks,return_exceptions=True)
         await self.client.aclose()
     def status(self):
-        return {'version':'1.3','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'market_regime':self.market_regime['regime'],'btc_return_60m':self.market_regime['btc_return'],'intel_asof':self.intel_asof,'experimental_asof':self.experimental_asof,'recovery_jobs':self.recovery_jobs,'recovery_active':self.recovery_active,'recovery_requests':self.recovery_requests,'recovery_rows':self.recovery_rows,'recovery_deferred':len(self.recovery_deferred),'recovery_last':self.recovery_last,'last_outage_gap_sec':self.last_outage_gap_sec,'startup_data_gap_sec':self.startup_data_gap_sec,'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}
+        return {'version':'1.4','mode':'demo' if self.c['demo'] else 'public','ws_connected':self.ws_connected,'seeding':self.seeding,'symbols':len(self.symbols),'ready_symbols':sum(len(x)>=31 for x in self.hist.values()),'last_ws':self.last_ws,'last_closed':self.last_closed,'ticker_at':int(self.ticker_at),'uptime':int(time.time())-self.started,'requests':self.requests,'failures':self.failures,'reconnects':self.reconnects,'backfilled':self.backfilled,'telegram_sent':self.telegram_sent,'db_bytes':self.db.size(),'errors':list(self.errors),'queue':len(self.queue),'gap_repairs':len(self.gaps),'market_regime':self.market_regime['regime'],'btc_return_60m':self.market_regime['btc_return'],'intel_asof':self.intel_asof,'experimental_asof':self.experimental_asof,'risk_asof':self.risk_asof,'recovery_jobs':self.recovery_jobs,'recovery_active':self.recovery_active,'recovery_requests':self.recovery_requests,'recovery_rows':self.recovery_rows,'recovery_deferred':len(self.recovery_deferred),'recovery_last':self.recovery_last,'last_outage_gap_sec':self.last_outage_gap_sec,'startup_data_gap_sec':self.startup_data_gap_sec,'rest_rate_limits':self.rate_limits,'rest_retries':self.rest_retries,'rest_interval_sec':round(self.rest_interval,2),'rest_pause_remaining_sec':max(0,round(self.rest_pause_until-time.monotonic())),'seed_total':self.seed_total,'seed_done':self.seed_done,'seed_cached':self.seed_cached,'retention_days':self.c['retention_days'],'event_retention_days':self.c['event_retention_days']}

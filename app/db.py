@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from contextlib import contextmanager
 from pathlib import Path
 from .research_ext import ResearchExtensions,EXT_SCHEMA
+from .risk import RiskResearch,RISK_SCHEMA
 HORIZONS=(1,5,15,30,60,240)
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS candles(symbol TEXT, ts INTEGER, o REAL,h REAL,l REAL,c REAL,v REAL,q REAL,PRIMARY KEY(symbol,ts)) WITHOUT ROWID;
@@ -19,11 +20,11 @@ CREATE TABLE IF NOT EXISTS scan_hours(symbol TEXT,hour INTEGER,mask INTEGER NOT 
 CREATE INDEX IF NOT EXISTS scan_hour_time ON scan_hours(hour);
 
 """
-class DB(ResearchExtensions):
+class DB(ResearchExtensions,RiskResearch):
     def __init__(self,path):
         self.path=Path(path); self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.conn() as c:
-            c.execute('PRAGMA journal_mode=WAL'); c.executescript(SCHEMA+EXT_SCHEMA)
+            c.execute('PRAGMA journal_mode=WAL'); c.executescript(SCHEMA+EXT_SCHEMA+RISK_SCHEMA)
     @contextmanager
     def conn(self):
         c=sqlite3.connect(self.path, timeout=10); c.row_factory=sqlite3.Row
@@ -65,6 +66,9 @@ class DB(ResearchExtensions):
         if not eligible: return
         kind,score,side=max(eligible,key=lambda x:x[1])
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            epoch=c.execute("SELECT ts FROM paper_epoch WHERE id=1").fetchone()
+            if epoch and ts<epoch[0]:return
             count,reserved=c.execute("SELECT count(*),coalesce(sum(notional),0) FROM paper WHERE status='open'").fetchone()
             pnl=c.execute("SELECT coalesce(sum(pnl),0) FROM paper WHERE status='closed'").fetchone()[0]
             if count>=cfg['paper_max_positions'] or cfg['paper_capital']+pnl-reserved<cfg['paper_notional']: return
@@ -73,6 +77,7 @@ class DB(ResearchExtensions):
                       (symbol,kind,ts,ts+60*cfg['paper_horizon'],side,price,cfg['paper_notional'],cfg['roundtrip_cost_pct']))
     def paper_resolve(self,now,grace=86400):
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
             pending=c.execute("SELECT p.id,p.entry,p.side,p.notional,p.cost_pct,k.c FROM paper p JOIN candles k ON k.symbol=p.symbol AND k.ts=p.target WHERE p.status='open' AND p.target<=?",(now,)).fetchall()
             for id,entry,side,notional,cost,exit in pending:
                 pnl=notional*((exit/entry-1)*side-cost/100)
@@ -122,7 +127,12 @@ class DB(ResearchExtensions):
                 FROM outcomes o JOIN events e ON e.id=o.event_id
                 WHERE o.status IN ('pending','missing') AND o.target BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM candles k WHERE k.symbol=e.symbol AND k.ts=o.target)
                 GROUP BY e.symbol ORDER BY first""",(lo,hi))]
-        return paper+research
+            paths=[dict(r) for r in c.execute("""SELECT t.symbol,min(p.cursor+60) first,max(min(t.target,?)) last,2 priority,count(*) n
+                FROM strategy_trades t JOIN risk_paths p ON p.trade_id=t.id
+                WHERE t.status='open' AND p.cursor+60 BETWEEN ? AND ?
+                AND NOT EXISTS(SELECT 1 FROM candles k WHERE k.symbol=t.symbol AND k.ts=p.cursor+60)
+                GROUP BY t.symbol ORDER BY first""",(hi//60*60,lo,hi))]
+        return paths+paper+research
     def recovery_health(self,now):
         with self.conn() as c:
             return dict(c.execute("""SELECT (SELECT count(*) FROM outcomes WHERE status='pending' AND target<?) overdue_outcomes,

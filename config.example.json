@@ -37,5 +37,9 @@
   "regime_threshold_pct": 0.75,
   "intelligence_days": 30,
   "experiments_enabled": true,
-  "experimental_capital": 200
+  "experimental_capital": 200,
+  "risk_enabled": true,
+  "risk_capital": 200,
+  "risk_coin_max_move_pct": 8,
+  "paper_reset_enabled": true
 }

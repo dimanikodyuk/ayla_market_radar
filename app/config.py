@@ -20,4 +20,5 @@ def load_config():
     if not isinstance(c["multi_enabled"],bool) or not isinstance(c["multi_capital"],(int,float)) or not 0<c["multi_capital"]<=1e9: raise ValueError("Invalid multi capital/settings")
     if not 0<c["regime_threshold_pct"]<=10 or not isinstance(c["intelligence_days"],int) or not 1<=c["intelligence_days"]<=90: raise ValueError("Invalid intelligence settings")
     if not isinstance(c["experiments_enabled"],bool) or not isinstance(c["experimental_capital"],(int,float)) or not 0<c["experimental_capital"]<=1e9: raise ValueError("Invalid experimental settings")
+    if not isinstance(c["risk_enabled"],bool) or not isinstance(c["paper_reset_enabled"],bool) or not 0<c["risk_capital"]<=1e9 or not 0<c["risk_coin_max_move_pct"]<=100: raise ValueError("Invalid risk settings")
     return c
